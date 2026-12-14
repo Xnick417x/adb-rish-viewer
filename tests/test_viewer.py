@@ -1,0 +1,186 @@
+import base64
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from adb_rish_viewer.cli import build_parser, load_config, main, save_config
+from adb_rish_viewer.modes import FreeRoamDriver, GuardError, SpectatorObserver, TargetedDriver
+from adb_rish_viewer.parser import (
+    diff_elements,
+    find_matching_element,
+    parse_focus,
+    parse_ui_nodes,
+    validate_package,
+    validate_type_text,
+)
+
+
+SAMPLE_XML = (
+    '<hierarchy>'
+    '<node text="Hello App" package="com.example.app" clickable="true" password="false" bounds="[0,0][200,100]"/>'
+    '<node text="hunter2" package="com.example.app" clickable="true" password="true" bounds="[0,100][200,200]"/>'
+    '<node text="Private SMS 123456" package="com.google.android.apps.messaging" clickable="false" password="false" bounds="[0,200][400,300]"/>'
+    '<node text="" content-desc="Settings" package="com.example.app" clickable="true" password="false" bounds="[200,0][300,100]"/>'
+    '</hierarchy>'
+)
+
+
+class FakeShell:
+    def __init__(self, responses: dict[str, str] | None = None, backend: str = "rish"):
+        self.backend = backend
+        self.responses = responses or {}
+        self.commands: list[str] = []
+
+    def run(self, command: str, timeout: float | None = None) -> str:
+        self.commands.append(command)
+        for key, val in self.responses.items():
+            if key in command:
+                return val
+        return ""
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+
+class ParserTests(unittest.TestCase):
+    def test_validate_package_accepts_valid_and_rejects_injection(self):
+        self.assertEqual(validate_package("com.example.app_1"), "com.example.app_1")
+        for bad in ("", "singleword", "com.example; rm -rf /", "com.example$(id)", "123.bad"):
+            with self.assertRaises(ValueError):
+                validate_package(bad)
+
+    def test_validate_type_text_rejects_shell_metachars(self):
+        self.assertEqual(validate_type_text("hello world-1.txt"), "hello world-1.txt")
+        for bad in ("", "a;b", "$(whoami)", "foo`bar`", "a|b", "a&b"):
+            with self.assertRaises(ValueError):
+                validate_type_text(bad)
+
+    def test_parse_ui_nodes_filters_package_and_masks_passwords(self):
+        els = parse_ui_nodes(SAMPLE_XML, allowed_pkg="com.example.app", mask_passwords=True)
+        texts = [e.text for e in els]
+        self.assertEqual(texts, ["Hello App", "[REDACTED]", "Settings"])
+        self.assertNotIn("Private SMS 123456", texts)
+        self.assertNotIn("hunter2", texts)
+        self.assertTrue(els[1].redacted)
+
+    def test_parse_ui_nodes_unrestricted_still_masks_passwords_by_default(self):
+        els = parse_ui_nodes(SAMPLE_XML, allowed_pkg=None, mask_passwords=True)
+        texts = [e.text for e in els]
+        self.assertIn("Private SMS 123456", texts)
+        self.assertIn("[REDACTED]", texts)
+        self.assertNotIn("hunter2", texts)
+
+    def test_parse_focus_handles_popup_windows_for_target(self):
+        dump = (
+            "  mCurrentFocus=Window{123 u0 Pop-Up Window}\n"
+            "  mFocusedApp=ActivityRecord{456 u0 com.example.app/.MainActivity t1}\n"
+        )
+        st = parse_focus(dump, target_pkg="com.example.app")
+        self.assertIsNotNone(st)
+        self.assertEqual(st.package, "com.example.app")
+        self.assertTrue(st.is_popup)
+
+    def test_parse_focus_normal_app(self):
+        dump = "  mCurrentFocus=Window{abc u0 com.google.android.apps.messaging/.Main}\n"
+        st = parse_focus(dump, target_pkg="com.example.app")
+        self.assertIsNotNone(st)
+        self.assertEqual(st.package, "com.google.android.apps.messaging")
+
+    def test_find_matching_element_prefers_exact_over_partial(self):
+        els = parse_ui_nodes(
+            '<node text="Extract here" package="a.b" bounds="[0,0][10,10]"/>'
+            '<node text="Extract" package="a.b" bounds="[20,20][30,30]"/>',
+            allowed_pkg="a.b",
+        )
+        m = find_matching_element(els, "Extract")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.text, "Extract")
+
+    def test_diff_elements_tracks_added_and_removed(self):
+        e1 = parse_ui_nodes('<node text="A" package="a.b" bounds="[0,0][10,10]"/>', allowed_pkg="a.b")
+        e2 = parse_ui_nodes(
+            '<node text="A" package="a.b" bounds="[0,0][10,10]"/>'
+            '<node text="B" package="a.b" bounds="[0,0][10,10]"/>',
+            allowed_pkg="a.b",
+        )
+        d = diff_elements(e1, e2)
+        self.assertTrue(d["changed"])
+        self.assertEqual(d["added"], ["B"])
+        self.assertEqual(d["removed"], [])
+
+
+class ModeSecurityTests(unittest.TestCase):
+    def test_spectator_is_strictly_read_only(self):
+        sh = FakeShell()
+        obs = SpectatorObserver(sh, "com.example.app")
+        for forbidden in ("tap", "tapat", "type_text", "back", "swipe", "kill", "start"):
+            self.assertFalse(hasattr(obs, forbidden), f"Spectator must not expose {forbidden}")
+        parser = build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["spectator", "tap", "OK"])
+
+    def test_spectator_refuses_when_target_not_in_front(self):
+        sh = FakeShell(responses={"uiautomator": "__ARV_AWAY__"})
+        obs = SpectatorObserver(sh, "com.example.app")
+        with self.assertRaises(GuardError):
+            obs.see()
+
+    def test_targeted_blocks_start_when_user_in_other_app(self):
+        sh = FakeShell(
+            responses={
+                "dumpsys window": "  mCurrentFocus=Window{1 u0 com.whatsapp/.HomeActivity}\n"
+            }
+        )
+        drv = TargetedDriver(sh, "com.example.app")
+        with self.assertRaises(GuardError):
+            drv.start()
+
+    def test_targeted_blocks_tap_when_target_leaves_front(self):
+        sh = FakeShell(responses={"input tap": ""})
+        drv = TargetedDriver(sh, "com.example.app")
+        with self.assertRaises(GuardError):
+            drv.tapat(100, 200)
+
+    def test_targeted_screenshot_validates_png_and_infront(self):
+        png = b"\x89PNG\r\n\x1a\nfake"
+        sh = FakeShell(responses={"screencap": base64.b64encode(png).decode("ascii")})
+        drv = TargetedDriver(sh, "com.example.app")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "shot.png"
+            drv.screenshot(out)
+            self.assertEqual(out.read_bytes(), png)
+
+    def test_free_roam_requires_explicit_acknowledgement(self):
+        sh = FakeShell()
+        with self.assertRaises(GuardError):
+            FreeRoamDriver(sh, acknowledged=False)
+
+    def test_free_roam_cli_rejects_without_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.json"
+            with patch("adb_rish_viewer.cli.DeviceShell", return_value=FakeShell()), patch(
+                "sys.stdin.isatty", return_value=False
+            ):
+                rc = main(["--config", str(cfg), "free-roam", "status"])
+                self.assertEqual(rc, 1)
+
+    def test_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.json"
+            rc = main(["--config", str(cfg), "config", "--pkg", "com.example.demo", "--backend", "rish"])
+            self.assertEqual(rc, 0)
+            loaded = load_config(cfg)
+            self.assertEqual(loaded["package"], "com.example.demo")
+            self.assertEqual(loaded["backend"], "rish")
+
+
+if __name__ == "__main__":
+    unittest.main()
