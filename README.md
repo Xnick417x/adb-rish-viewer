@@ -8,7 +8,7 @@ Built for Android app developers and AI coding agents (Claude Code, Gemini CLI, 
 
 | Mode | Purpose | Scope | Can tap / type / restart? | Security guardrails |
 |---|---|---|---|---|
-| **Targeted Testing** (`targeted`) | Automated UI tests & agent-driven testing | One configured package | Yes | Phone-side focus gate, package-only XML filter, password redaction, PID-scoped `logcat`, refuses to steal focus from other apps |
+| **Targeted Testing** (`targeted`) | Automated UI tests & agent-driven testing | One configured package | Yes | Phone-side focus gate (unknown refuses), 5-min test claim & work-in-progress guard, package-only XML filter, password redaction, UID-scoped crash-safe `logcat` |
 | **Spectator** (`spectator`) | Live read-only debugging while *you* use your app | One configured package | **No (100% read-only)** | All input/control commands disabled; pauses automatically whenever you leave the target app; streams screen diffs + app `logcat` |
 | **Free Roam** (`free-roam`) | Unrestricted full-device flows (pickers, Share sheets, cross-app tests) | Entire device | Yes | Disabled by default; requires explicit `--i-understand-the-risks` opt-in + warning banner; still masks password fields unless overridden |
 
@@ -18,11 +18,10 @@ Built for Android app developers and AI coding agents (Claude Code, Gemini CLI, 
 
 1. **Phone-side filtering before data leaves the device:** Every UI capture runs `uiautomator dump` in `/data/local/tmp`, filters strictly to `package="<your.app>"` inside the Android shell, and deletes the XML file immediately. Text from messages, notifications, or any other app never crosses stdout or enters an AI agent's context.
 2. **Pre- and post-capture focus gate on every read, tap, and screenshot:** Before reading the screen, taking a screenshot, or sending any tap/swipe/text, the tool verifies on the phone that `mCurrentFocus=Window` belongs to your configured target package (or its own popup menu). Screenshots re-verify focus immediately *after* `screencap -p` and delete the remote temp PNG before transfer if focus changed mid-capture — guaranteeing zero private screenshot retention.
-3. **Fast, zero-noise persistent PTY `rish` session (~45–55 ms/cmd):** On `rish`, `DeviceShell` opens a single persistent pseudo-terminal (`pty.openpty()`) with echo disabled and split-literal BEGIN/END sentinel framing (`__ARVB_""<id>__` / `__ARVE_""<id>__`) instead of reconnecting Shizuku per command. Prompts, echoed command lines, and PTY `\r\n` noise never leak into output, and binary files (PNGs) transfer cleanly via `base64` with non-base64 stripping.
-3. **Password field redaction:** Accessibility nodes marked `password="true"` are replaced with `[REDACTED]` even inside your own target app.
-4. **PID-scoped logs:** `logcat` reads only lines belonging to your target app's PID (`logcat --pid=<pid>`), never system-wide or other-app logs.
-5. **Strict read-only Spectator:** `SpectatorObserver` exposes zero input or app-control commands. Even if an AI agent runs in Spectator mode, it cannot tap, type, swipe, or restart your app.
-6. **Zero shared-storage clutter:** All shell traffic and screenshots stream over the persistent pipe in memory; nothing is written to `/storage/emulated/0`.
+3. **Fast persistent named-pipe `rish` session (~0.09–0.12 s per separate CLI call):** `rish` does **not** need a pseudo-terminal (`pty`) to stay open — it only needs an input that never reaches EOF. `FifoShell` opens a named pipe (`shell.fifo`) read+write (`exec 7<>"$1"`) with no echo, no prompt, and no `\r\n` noise, so separate CLI invocations reuse one background `rish` process (stopped cleanly by `home` or automatically after 30 minutes). Screenshots on `rish` write directly to shared storage (`.arv`), re-verify focus, and move with zero base64 overhead; every temp file is unlinked immediately.
+4. **Password field redaction:** Accessibility nodes marked `password="true"` are replaced with `[REDACTED]` even inside your own target app.
+5. **UID-scoped crash-safe logs:** `logcat` filters by your target app's Android UID (`logcat --uid=<uid>`) and trims with `tail -n` *after* level filtering, so crash traces still appear even after the app process dies.
+6. **Strict read-only Spectator & test-claim ownership:** `SpectatorObserver` exposes zero input or app-control commands. `TargetedDriver` refuses unknown focus, checks for open sub-activities or running foreground services before taking over, and tracks a 5-minute test claim file so `start`, `kill`, and `home` never interrupt a user-opened session.
 
 ---
 
@@ -141,7 +140,7 @@ Use your app yourself while an AI agent (or terminal) watches live for UI transi
 ```
 
 Notes on Spectator timing:
-- Window focus and Activity changes are polled every `~0.35s`, and `logcat --pid` streams errors/warnings as they happen.
+- Window focus and Activity changes are polled every `~0.35s`, and UID-scoped `logcat --uid` streams errors/warnings as they happen (even across crashes).
 - Full UI text snapshots use Android's `uiautomator dump`, which takes `~1.5–2.5s` per capture; Spectator only emits events when the screen or Activity actually changes.
 - Whenever you switch away from your target app (for example to answer a text), Spectator prints `paused: target '<pkg>' not in front` and stops reading until you return.
 
@@ -175,7 +174,7 @@ See [SKILL.md](SKILL.md) for a drop-in Agent Skill file compatible with Claude C
 - Use `targeted` (scoped to one package) for automated UI testing after asking permission to take over the phone.
 - Never enable `free-roam` without explicit user permission for that task.
 
-For fast multi-step test suites (dozens of taps, swipes, `SharedPreferences` checks, and screenshots without re-spawning the CLI per step), import `DeviceShell` and `TargetedDriver` directly so all actions reuse **one** persistent PTY `rish` session (~45–55 ms/cmd):
+For fast multi-step test suites (or separate CLI invocations reusing the same background `FifoShell` session at ~0.09–0.12 s/cmd), import `DeviceShell` and `TargetedDriver` directly:
 
 ```python
 from pathlib import Path

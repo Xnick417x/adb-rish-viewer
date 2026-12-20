@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from adb_rish_viewer.cli import build_parser, load_config, main, save_config
-from adb_rish_viewer.modes import FreeRoamDriver, GuardError, SpectatorObserver, TargetedDriver, _infront_shell_fn
+from adb_rish_viewer.fifo_shell import ShellError, app_logs
+from adb_rish_viewer.modes import FreeRoamDriver, GuardError, ModeError, SpectatorObserver, TargetedDriver, _infront_shell_fn
 from adb_rish_viewer.parser import (
     diff_elements,
     find_matching_element,
@@ -223,6 +224,50 @@ class ModeSecurityTests(unittest.TestCase):
         fn = _infront_shell_fn("com.example.app")
         self.assertIn("mCurrentFocus=Window", fn)
         self.assertIn("mFocusedApp=ActivityRecord", fn)
+
+    def test_unknown_focus_refuses_start(self):
+        sh = FakeShell(responses={"dumpsys window": ""})
+        with tempfile.TemporaryDirectory() as td:
+            drv = TargetedDriver(sh, "com.example.app", state_dir=Path(td))
+            self.assertFalse(drv._can_take_focus())
+            with self.assertRaises(GuardError):
+                drv.start()
+
+    def test_unclaimed_app_refuses_start_kill_and_home(self):
+        sh = FakeShell(
+            responses={"dumpsys window": "  mCurrentFocus=Window{1 u0 com.example.app/.MainActivity}\n"}
+        )
+        with tempfile.TemporaryDirectory() as td:
+            drv = TargetedDriver(sh, "com.example.app", state_dir=Path(td))
+            with self.assertRaises(GuardError):
+                drv.start()
+            with self.assertRaises(GuardError):
+                drv.kill()
+            with self.assertRaises(GuardError):
+                drv.home()
+
+    def test_missing_markers_raise_shell_error(self):
+        with self.assertRaises(ShellError):
+            DeviceShell._extract_framed_output("broken raw text", "__B__", "__E__")
+
+    def test_empty_screen_read_raises_mode_error(self):
+        sh = FakeShell(responses={"uiautomator": ""})
+        obs = SpectatorObserver(sh, "com.example.app")
+        with patch("time.sleep"):
+            with self.assertRaises(ModeError):
+                obs.see()
+
+    def test_uid_app_logs_filters_by_uid_and_tails_after(self):
+        sh = FakeShell(
+            responses={
+                "pm list packages -U": "package:com.example.app uid:10667\n",
+                "logcat -d -v time --uid=10667": "--------- beginning of main\n12-20 05:00:00.000 E/App: boom\n",
+            }
+        )
+        lines = app_logs(sh, "com.example.app", lines=20, level="E")
+        self.assertEqual(lines, ["12-20 05:00:00.000 E/App: boom"])
+        self.assertIn("--uid=10667", sh.commands[-1])
+        self.assertIn("tail -n 20", sh.commands[-1])
 
 
 if __name__ == "__main__":
