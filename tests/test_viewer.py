@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from adb_rish_viewer.cli import build_parser, load_config, main, save_config
-from adb_rish_viewer.modes import FreeRoamDriver, GuardError, SpectatorObserver, TargetedDriver
+from adb_rish_viewer.modes import FreeRoamDriver, GuardError, SpectatorObserver, TargetedDriver, _infront_shell_fn
 from adb_rish_viewer.parser import (
     diff_elements,
     find_matching_element,
@@ -15,6 +15,7 @@ from adb_rish_viewer.parser import (
     validate_package,
     validate_type_text,
 )
+from adb_rish_viewer.shell import DeviceShell
 
 
 SAMPLE_XML = (
@@ -180,6 +181,48 @@ class ModeSecurityTests(unittest.TestCase):
             loaded = load_config(cfg)
             self.assertEqual(loaded["package"], "com.example.demo")
             self.assertEqual(loaded["backend"], "rish")
+
+    def test_shell_extract_framed_output_strips_pty_echo_and_prompts(self):
+        raw = (
+            'OP611FL1:/ $ printf \'\\n%s\\n\' __ARVB_""abc123__; ( wm size\r\n'
+            ') </dev/null 2>&1; printf \'\\n%s\\n\' __ARVE_""abc123__\r\n'
+            "\r\n"
+            "__ARVB_abc123__\r\n"
+            "Physical size: 1272x2772\r\n"
+            "\r\n"
+            "__ARVE_abc123__\r\n"
+            "OP611FL1:/ $ "
+        )
+        out = DeviceShell._extract_framed_output(raw, "__ARVB_abc123__", "__ARVE_abc123__")
+        self.assertEqual(out, "Physical size: 1272x2772")
+
+    def test_screenshot_discards_on_mid_capture_focus_loss(self):
+        sh = FakeShell(responses={"screencap": "__ARV_AWAY__"})
+        drv = TargetedDriver(sh, "com.example.app")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "shot.png"
+            with self.assertRaises(GuardError):
+                drv.screenshot(out)
+            self.assertFalse(out.exists())
+        # Verify post-capture infront check and remote file cleanup are present
+        self.assertEqual(sh.commands[0].count("infront ||"), 2)
+        self.assertIn("rm -f $f", sh.commands[0])
+
+    def test_screenshot_handles_pty_crlf_wrapped_base64(self):
+        png = b"\x89PNG\r\n\x1a\nfakebytes"
+        b64 = base64.b64encode(png).decode("ascii")
+        noisy = f"  {b64[:8]}\r\n{b64[8:]}\r\n "
+        sh = FakeShell(responses={"screencap": noisy})
+        drv = TargetedDriver(sh, "com.example.app")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "shot.png"
+            drv.screenshot(out)
+            self.assertEqual(out.read_bytes(), png)
+
+    def test_infront_shell_fn_matches_exact_window_prefix(self):
+        fn = _infront_shell_fn("com.example.app")
+        self.assertIn("mCurrentFocus=Window", fn)
+        self.assertIn("mFocusedApp=ActivityRecord", fn)
 
 
 if __name__ == "__main__":

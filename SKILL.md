@@ -39,8 +39,12 @@ adb-rish-viewer targeted logs --level W
 adb-rish-viewer targeted home
 ```
 
-## Rules
+## Rules & On-Device Best Practices
 
 - Never switch to `free-roam` to bypass a `Target app is not in front` guard; wait for the user or ask first.
 - Never pass `--show-passwords`.
-- Always call `targeted home` (or `kill`) when finished with a Targeted Testing run so the phone returns cleanly to the user.
+- Always call `targeted home` (or `kill`) when finished with a Targeted Testing run so the phone returns cleanly to the user — and never silently re-grab focus after returning to Termux.
+- **Stay connected for multi-step suites:** For fast multi-step verification (10+ actions), import `DeviceShell` + `TargetedDriver` from `adb_rish_viewer` in one Python script so all commands share a single persistent PTY `rish` shell (~45–55 ms/cmd, zero reconnects, zero prompt/echo noise) instead of spawning a new CLI process per tap.
+- **Ticking timers & `uiautomator`:** Android's `uiautomator dump` waits for UI idle and can stall on live animated timers (e.g., active recording timers). Cache docked button coordinates with `see` *before* starting the timer and use `tapat` to stop it.
+- **Tap-outside overlays (`ACTION_OUTSIDE`):** Avoid tapping the top status bar (`y < ~180`) to dismiss floating overlays; tap inside the app body (e.g., `y = 360`).
+- **Heads-up notifications:** After triggering a high-priority notification banner, wait ~5s before tapping top header controls hidden underneath it.

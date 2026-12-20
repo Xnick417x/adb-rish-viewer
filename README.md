@@ -17,7 +17,8 @@ Built for Android app developers and AI coding agents (Claude Code, Gemini CLI, 
 ## Security & Privacy Model (`targeted` and `spectator`)
 
 1. **Phone-side filtering before data leaves the device:** Every UI capture runs `uiautomator dump` in `/data/local/tmp`, filters strictly to `package="<your.app>"` inside the Android shell, and deletes the XML file immediately. Text from messages, notifications, or any other app never crosses stdout or enters an AI agent's context.
-2. **Focus gate on every read and tap:** Before reading the screen, taking a screenshot, or sending any tap/swipe/text, the tool verifies on the phone that `mCurrentFocus` belongs to your configured target package (or its own popup menu). Switching away to another app blocks Targeted actions and automatically pauses Spectator.
+2. **Pre- and post-capture focus gate on every read, tap, and screenshot:** Before reading the screen, taking a screenshot, or sending any tap/swipe/text, the tool verifies on the phone that `mCurrentFocus=Window` belongs to your configured target package (or its own popup menu). Screenshots re-verify focus immediately *after* `screencap -p` and delete the remote temp PNG before transfer if focus changed mid-capture — guaranteeing zero private screenshot retention.
+3. **Fast, zero-noise persistent PTY `rish` session (~45–55 ms/cmd):** On `rish`, `DeviceShell` opens a single persistent pseudo-terminal (`pty.openpty()`) with echo disabled and split-literal BEGIN/END sentinel framing (`__ARVB_""<id>__` / `__ARVE_""<id>__`) instead of reconnecting Shizuku per command. Prompts, echoed command lines, and PTY `\r\n` noise never leak into output, and binary files (PNGs) transfer cleanly via `base64` with non-base64 stripping.
 3. **Password field redaction:** Accessibility nodes marked `password="true"` are replaced with `[REDACTED]` even inside your own target app.
 4. **PID-scoped logs:** `logcat` reads only lines belonging to your target app's PID (`logcat --pid=<pid>`), never system-wide or other-app logs.
 5. **Strict read-only Spectator:** `SpectatorObserver` exposes zero input or app-control commands. Even if an AI agent runs in Spectator mode, it cannot tap, type, swipe, or restart your app.
@@ -167,12 +168,28 @@ For testing system pickers, permission dialogs, "Open with" / Share sheets, or c
 
 ---
 
-## Using with AI Agents
+## Using with AI Agents & Persistent Python Suites
 
 See [SKILL.md](SKILL.md) for a drop-in Agent Skill file compatible with Claude Code, Antigravity, and other Agent Skills tools. It instructs the agent to:
 - Default to `spectator` (read-only) when watching the user reproduce a bug.
 - Use `targeted` (scoped to one package) for automated UI testing after asking permission to take over the phone.
 - Never enable `free-roam` without explicit user permission for that task.
+
+For fast multi-step test suites (dozens of taps, swipes, `SharedPreferences` checks, and screenshots without re-spawning the CLI per step), import `DeviceShell` and `TargetedDriver` directly so all actions reuse **one** persistent PTY `rish` session (~45–55 ms/cmd):
+
+```python
+from pathlib import Path
+from adb_rish_viewer.modes import TargetedDriver
+from adb_rish_viewer.shell import DeviceShell
+
+with DeviceShell(backend="rish") as sh:
+    drv = TargetedDriver(sh, "com.example.myapp")
+    drv.start()
+    els = drv.see()
+    drv.tap("Settings")
+    drv.screenshot(Path("/tmp/settings.png"))
+    drv.home()
+```
 
 ---
 

@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import shlex
 import sys
 import time
@@ -39,10 +40,10 @@ class GuardError(ModeError):
 def _infront_shell_fn(pkg: str) -> str:
     return (
         "infront(){ "
-        "w=$(dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'); "
-        f"echo \"$w\" | grep mCurrentFocus | grep -q ' {pkg}/' && return 0; "
-        f"echo \"$w\" | grep mCurrentFocus | grep -qE '{POPUP_PATTERN}' "
-        f"&& echo \"$w\" | grep mFocusedApp | grep -q ' {pkg}/'; "
+        "w=$(dumpsys window | grep -E 'mCurrentFocus=Window|mFocusedApp=ActivityRecord'); "
+        f"echo \"$w\" | grep 'mCurrentFocus=Window' | grep -q ' {pkg}/' && return 0; "
+        f"echo \"$w\" | grep 'mCurrentFocus=Window' | grep -qE '{POPUP_PATTERN}' "
+        f"&& echo \"$w\" | grep 'mFocusedApp=ActivityRecord' | grep -q ' {pkg}/'; "
         "}"
     )
 
@@ -75,7 +76,10 @@ class SpectatorObserver:
         self.mask_passwords = mask_passwords
 
     def focus(self) -> FocusState | None:
-        raw = self.shell.run("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", timeout=6)
+        raw = self.shell.run(
+            "dumpsys window | grep -E 'mCurrentFocus=Window|mFocusedApp=ActivityRecord'",
+            timeout=6,
+        )
         return parse_focus(raw, target_pkg=self.pkg)
 
     def is_target_in_front(self) -> bool:
@@ -102,12 +106,19 @@ class SpectatorObserver:
 
     def screenshot(self, output_path: Path) -> Path:
         fn = _infront_shell_fn(self.pkg)
-        cmd = f"{fn}; infront || {{ echo __ARV_AWAY__; exit; }}; screencap -p | base64"
-        raw = self.shell.run(cmd, timeout=15)
+        # Verify focus BOTH before and after screencap; discard remote file immediately on focus loss.
+        cmd = (
+            f"{fn}; f=/data/local/tmp/.arv-cap.png; rm -f $f; "
+            "infront || { echo __ARV_AWAY__; exit; }; "
+            "screencap -p $f; "
+            "infront || { rm -f $f; echo __ARV_AWAY__; exit; }; "
+            "base64 $f; rm -f $f"
+        )
+        raw = self.shell.run(cmd, timeout=20)
         if "__ARV_AWAY__" in raw.splitlines()[:2]:
             raise GuardError(f"Target app '{self.pkg}' is not in front; no screenshot taken.")
-        data = base64.b64decode("".join(raw.splitlines()))
-        if not data.startswith(b"\x89PNG"):
+        data = base64.b64decode(re.sub(r"[^A-Za-z0-9+/=]", "", raw))
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ModeError("Screenshot capture failed or returned non-PNG data")
         output_path.write_bytes(data)
         return output_path
@@ -294,9 +305,10 @@ class TargetedDriver(SpectatorObserver):
         self.shell.run(f"am force-stop {self.pkg}", timeout=8)
 
     def home(self, return_pkg: str = "com.termux/.app.TermuxActivity") -> None:
-        self.shell.run(f"am force-stop {self.pkg}", timeout=8)
-        if self.shell.backend == "rish":
+        was_in_front = self.is_target_in_front()
+        if was_in_front and self.shell.backend == "rish":
             self.shell.run(f"am start -n {return_pkg}", timeout=8)
+        self.shell.run(f"am force-stop {self.pkg}", timeout=8)
 
 
 @dataclass
@@ -318,7 +330,10 @@ class FreeRoamDriver:
         print(FREE_ROAM_BANNER, file=sys.stderr)
 
     def focus(self) -> FocusState | None:
-        raw = self.shell.run("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", timeout=6)
+        raw = self.shell.run(
+            "dumpsys window | grep -E 'mCurrentFocus=Window|mFocusedApp=ActivityRecord'",
+            timeout=6,
+        )
         return parse_focus(raw, target_pkg=None)
 
     def see(self) -> list[UiElement]:
@@ -381,9 +396,10 @@ class FreeRoamDriver:
         self.shell.run(f"am force-stop {clean}", timeout=8)
 
     def screenshot(self, output_path: Path) -> Path:
-        raw = self.shell.run("screencap -p | base64", timeout=15)
-        data = base64.b64decode("".join(raw.splitlines()))
-        if not data.startswith(b"\x89PNG"):
+        cmd = "f=/data/local/tmp/.arv-cap.png; rm -f $f; screencap -p $f && base64 $f; rm -f $f"
+        raw = self.shell.run(cmd, timeout=20)
+        data = base64.b64decode(re.sub(r"[^A-Za-z0-9+/=]", "", raw))
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ModeError("Screenshot capture failed or returned non-PNG data")
         output_path.write_bytes(data)
         return output_path
